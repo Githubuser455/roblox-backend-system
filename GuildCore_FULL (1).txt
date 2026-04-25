@@ -1,0 +1,322 @@
+-- FULL Guild Core Module (All Features)
+
+local Guilds = {}
+
+local _L = require(game.ReplicatedStorage:WaitForChild("Framework"):WaitForChild("Library"))
+
+local GUILD_DS = _L.DataStoreService:GetDataStore("guild-".._L.Settings.StatsVersion)
+local PLAYER_DS = _L.DataStoreService:GetDataStore("guildplayer-".._L.Settings.StatsVersion)
+local LB_DS = _L.DataStoreService:GetOrderedDataStore("guild-donations-".._L.Settings.StatsVersion)
+
+local function DefaultGuild()
+	return {
+		GUID = "",
+		Name = "Guild",
+		Owner = 0,
+		Members = {},
+		Roles = {},
+		TotalDonated = 0,
+		History = {}
+	}
+end
+
+local function DefaultPlayer()
+	return {
+		Guild = nil,
+		Invites = {}
+	}
+end
+
+function Guilds:GetGuild(GUID)
+	local data
+	local s = pcall(function()
+		data = GUILD_DS:GetAsync(GUID)
+	end)
+
+	if not s then return nil end
+	if not data then
+		data = DefaultGuild()
+		GUILD_DS:SetAsync(GUID, data)
+	end
+	return data
+end
+
+function Guilds:GetPlayer(player)
+	local id = typeof(player) == "number" and player or player.UserId
+	id = tostring(id)
+
+	local data
+	local s = pcall(function()
+		data = PLAYER_DS:GetAsync(id)
+	end)
+
+	if not s then return nil end
+	if not data then
+		data = DefaultPlayer()
+		PLAYER_DS:SetAsync(id, data)
+	end
+	return data
+end
+
+function Guilds:UpdateGuild(GUID, newData)
+	pcall(function()
+		GUILD_DS:UpdateAsync(GUID, function(old)
+			old = old or DefaultGuild()
+			for i,v in pairs(newData) do
+				old[i] = v
+			end
+			return old
+		end)
+	end)
+
+	local g = self:GetGuild(GUID)
+	if g then
+		pcall(function()
+			LB_DS:SetAsync(GUID, g.TotalDonated or 0)
+		end)
+	end
+end
+
+function Guilds:UpdatePlayer(player, newData)
+	local id = typeof(player) == "number" and player or player.UserId
+	id = tostring(id)
+
+	pcall(function()
+		PLAYER_DS:UpdateAsync(id, function(old)
+			old = old or DefaultPlayer()
+			for i,v in pairs(newData) do
+				old[i] = v
+			end
+			return old
+		end)
+	end)
+end
+
+function Guilds:GenerateGUID()
+	return "guild-".._L.Functions.GenerateUID()
+end
+
+-- CREATE
+function Guilds:Create(player, name, cost)
+	local save = _L.Saving.Get(player)
+	if not save or save.Diamonds < cost then
+		return false, "Not enough diamonds"
+	end
+
+	local plr = self:GetPlayer(player)
+	if plr.Guild then
+		return false, "Already in guild"
+	end
+
+	local GUID = self:GenerateGUID()
+
+	local g = DefaultGuild()
+	g.GUID = GUID
+	g.Name = name
+	g.Owner = player.UserId
+	g.Members = {player.UserId}
+	g.Roles[player.UserId] = "Leader"
+
+	self:UpdateGuild(GUID, g)
+
+	plr.Guild = GUID
+	self:UpdatePlayer(player, plr)
+
+	save.Diamonds -= cost
+
+	return true, GUID
+end
+
+-- INVITE
+function Guilds:Invite(player, targetId)
+	local plr = self:GetPlayer(player)
+	if not plr or not plr.Guild then return false end
+
+	local g = self:GetGuild(plr.Guild)
+	if not g then return false end
+
+	local role = g.Roles[player.UserId]
+	if role ~= "Leader" and role ~= "Officer" then
+		return false, "No permission"
+	end
+
+	local target = self:GetPlayer(targetId)
+	if not target then return false end
+
+	table.insert(target.Invites, {
+		GUID = g.GUID,
+		Sender = player.UserId
+	})
+
+	self:UpdatePlayer(targetId, target)
+	return true
+end
+
+-- ACCEPT
+function Guilds:Accept(player, GUID)
+	local g = self:GetGuild(GUID)
+	local plr = self:GetPlayer(player)
+
+	if not g or not plr then return false end
+	if plr.Guild then return false end
+
+	table.insert(g.Members, player.UserId)
+	g.Roles[player.UserId] = "Member"
+
+	for i,v in ipairs(plr.Invites) do
+		if v.GUID == GUID then
+			table.remove(plr.Invites, i)
+			break
+		end
+	end
+
+	plr.Guild = GUID
+
+	self:UpdateGuild(GUID, g)
+	self:UpdatePlayer(player, plr)
+
+	return true
+end
+
+-- LEAVE
+function Guilds:Leave(player)
+	local plr = self:GetPlayer(player)
+	if not plr or not plr.Guild then return false end
+
+	local g = self:GetGuild(plr.Guild)
+	if not g then return false end
+
+	if g.Owner == player.UserId then
+		return false, "Leader cannot leave"
+	end
+
+	for i,v in ipairs(g.Members) do
+		if v == player.UserId then
+			table.remove(g.Members, i)
+			break
+		end
+	end
+
+	g.Roles[player.UserId] = nil
+	plr.Guild = nil
+
+	self:UpdateGuild(g.GUID, g)
+	self:UpdatePlayer(player, plr)
+
+	return true
+end
+
+-- KICK
+function Guilds:Kick(player, targetId)
+	local plr = self:GetPlayer(player)
+	if not plr or not plr.Guild then return false end
+
+	local g = self:GetGuild(plr.Guild)
+	if not g then return false end
+
+	if g.Owner ~= player.UserId then
+		return false, "Only leader"
+	end
+
+	for i,v in ipairs(g.Members) do
+		if v == targetId then
+			table.remove(g.Members, i)
+			break
+		end
+	end
+
+	g.Roles[targetId] = nil
+
+	local t = self:GetPlayer(targetId)
+	if t then
+		t.Guild = nil
+		self:UpdatePlayer(targetId, t)
+	end
+
+	self:UpdateGuild(g.GUID, g)
+
+	return true
+end
+
+-- PROMOTE / DEMOTE
+function Guilds:Promote(player, targetId)
+	local g = self:GetGuild(self:GetPlayer(player).Guild)
+	if not g then return false end
+
+	if g.Owner ~= player.UserId then
+		return false, "Only leader"
+	end
+
+	if g.Roles[targetId] == "Member" then
+		g.Roles[targetId] = "Officer"
+	end
+
+	self:UpdateGuild(g.GUID, g)
+	return true
+end
+
+function Guilds:Demote(player, targetId)
+	local g = self:GetGuild(self:GetPlayer(player).Guild)
+	if not g then return false end
+
+	if g.Owner ~= player.UserId then
+		return false, "Only leader"
+	end
+
+	if g.Roles[targetId] == "Officer" then
+		g.Roles[targetId] = "Member"
+	end
+
+	self:UpdateGuild(g.GUID, g)
+	return true
+end
+
+-- DONATE
+function Guilds:Donate(player, amount)
+	local save = _L.Saving.Get(player)
+	if not save or save.Diamonds < amount then
+		return false, "Not enough diamonds"
+	end
+
+	local plr = self:GetPlayer(player)
+	if not plr.Guild then return false end
+
+	local g = self:GetGuild(plr.Guild)
+	if not g then return false end
+
+	save.Diamonds -= amount
+	g.TotalDonated += amount
+
+	self:UpdateGuild(g.GUID, g)
+
+	return true
+end
+
+-- LEADERBOARD
+function Guilds:GetLeaderboard()
+	local success, pages = pcall(function()
+		return LB_DS:GetSortedAsync(false, 50)
+	end)
+
+	if not success or not pages then return {} end
+
+	local data = pages:GetCurrentPage()
+	local result = {}
+
+	for rank, entry in ipairs(data) do
+		local g = self:GetGuild(entry.key)
+		if g then
+			table.insert(result, {
+				Rank = rank,
+				Name = g.Name,
+				Donated = g.TotalDonated,
+				Members = #g.Members,
+				GUID = g.GUID
+			})
+		end
+	end
+
+	return result
+end
+
+return Guilds
